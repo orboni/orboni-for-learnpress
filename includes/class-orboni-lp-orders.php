@@ -21,7 +21,8 @@ defined('ABSPATH') || exit;
  *   that was lost. Paid in full again → the order Completed again, and
  *   LearnPress gives the enrolment back. Nothing else takes a paid order back;
  * - cancelled, by the student, an admin or another plugin → its pages that
- *   may still be open are closed at Orboni.
+ *   can still be paid, late payments included, are closed at Orboni; never
+ *   one money is on its way to, which a note names instead.
  *
  * LearnPress completes an order and enrols its student in steps, the
  * enrolment only on a change of the order's status, and any of them can
@@ -80,10 +81,17 @@ class Orboni_LP_Orders
     /** The scheduled read-back (WP-Cron). */
     public const CHECK_HOOK = 'orboni_learnpress_check_order';
 
-    /** Minutes after the session is made, then after it expires, that it is read back. */
+    /**
+     * Minutes after the session is made, then after it expires, that it is
+     * read back. Orboni completes a payment that arrives up to a day after
+     * its page expired (`late_watch_hours`, 24).
+     */
     private const CHECK_AFTER_CREATED = [10];
 
-    private const CHECK_AFTER_EXPIRY = [2, 30, 65];
+    private const CHECK_AFTER_EXPIRY = [2, 30, 65, 180, 480, 1440, 1500];
+
+    /** Hours after a page expired that Orboni may still take a payment on it. */
+    private const LATE_HOURS = 25;
 
     /** Minutes after it is paid or taken back: its money may leave the chain, or come back. */
     private const CHECK_AFTER_PAID = [60, 360, 720, 1440, 2160, 2880];
@@ -92,6 +100,15 @@ class Orboni_LP_Orders
     private const CHECK_AGAIN = 15;
 
     private const CHECK_AGAIN_DAYS = 3;
+
+    /**
+     * A payment on its way or held for review is read back, further apart
+     * the longer ago its page ended (at most this many minutes), for as long
+     * as Orboni watches a transfer on its way (`pending_watch_days`).
+     */
+    private const WATCH_LONGEST = 720;
+
+    private const WATCH_DAYS = 14;
 
     /** The order's newest pages read by a check: a student may have paid an older one. */
     private const PAGES_READ = 10;
@@ -237,9 +254,10 @@ class Orboni_LP_Orders
      * later call goes on from it; the event is taken only after them all.
      *
      * @return array{0: string, 1: array<string, mixed>|null} `applied`,
-     *                                                        `duplicate` (an event already taken) or `none` (no such order); or, to
-     *                                                        be tried again, `busy`, `unavailable` (Orboni did not answer) or
-     *                                                        `failed`. Then the session, when it was read.
+     *                                                        `duplicate` (an event already taken), `none` (no such order) or
+     *                                                        `gone` (Orboni has no such session); or, to be tried again, `busy`,
+     *                                                        `unavailable` (Orboni did not answer) or `failed`. Then the session,
+     *                                                        when it was read.
      */
     public static function sync($order_id, $session_id, $event = '', $event_id = '')
     {
@@ -265,6 +283,12 @@ class Orboni_LP_Orders
             }
 
             $read = (new Orboni_LP_Api(Orboni_LP_Settings::secret_key()))->get_session($session_id);
+            if (is_wp_error($read) && Orboni_LP_Gateway::not_found($read)) {
+                // Another key's mode, a site moved: nothing can be paid on it, and nothing reads it again for that.
+                Orboni_LP_Log::info(sprintf('Order %d: Orboni has no session %s.', $order_id, $session_id));
+
+                return ['gone', null];
+            }
             if (is_wp_error($read)) {
                 Orboni_LP_Log::error(sprintf('Order %d: could not read session %s: %s', $order_id, $session_id, $read->get_error_message()));
                 self::check_again($order_id);
@@ -274,6 +298,7 @@ class Orboni_LP_Orders
             $session = $read;
 
             self::apply($order, $session, $event);
+            self::keep_watching($order_id, $session);
 
             if ($event_id !== '') {
                 $taken[] = $event_id;
@@ -293,7 +318,8 @@ class Orboni_LP_Orders
 
     /**
      * Read-backs for a new session: the order is right even when no webhook
-     * is set up and the student never comes back.
+     * is set up and the student never comes back, and a payment that arrives
+     * up to a day after the page expired is still found.
      */
     public static function schedule($order_id, $expires_at)
     {
@@ -316,14 +342,75 @@ class Orboni_LP_Orders
         }
     }
 
-    /** Another read-back soon, after one that could not be done; further apart the longer ago the page ended. */
+    /** A read-back at `$at`, unless one comes sooner. */
+    private static function add_check($order_id, $at)
+    {
+        $next = wp_next_scheduled(self::CHECK_HOOK, [(int) $order_id]);
+        if ($next === false || $next > $at) {
+            wp_schedule_single_event($at, self::CHECK_HOOK, [(int) $order_id]);
+        }
+    }
+
+    /** Seconds to the next read-back: a quarter of the time since the page ended, from 15 minutes. */
+    private static function back_off($since, $longest)
+    {
+        return (int) min(max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $since / 4), $longest);
+    }
+
+    /**
+     * Another read-back soon, after one that could not be done; further
+     * apart the longer ago the order's newest page ended, for three days.
+     * While money is on its way as last read back ({@see watched()}), for
+     * as long as {@see keep_watching()} would read it: one read that fails
+     * on day four must not end the watch, which only a read that worked
+     * goes on with.
+     */
     private static function check_again($order_id)
     {
         $past = time() - (int) self::meta($order_id, self::META_EXPIRES);
-        $at = time() + (int) max(self::CHECK_AGAIN * MINUTE_IN_SECONDS, $past / 4);
-        $next = wp_next_scheduled(self::CHECK_HOOK, [$order_id]);
-        if (($next === false || $next > $at) && $past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
-            wp_schedule_single_event($at, self::CHECK_HOOK, [$order_id]);
+        if ($past < self::WATCH_DAYS * DAY_IN_SECONDS && self::watched($order_id)) {
+            self::add_check($order_id, time() + self::back_off($past, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
+        } elseif ($past < self::CHECK_AGAIN_DAYS * DAY_IN_SECONDS) {
+            self::add_check($order_id, time() + self::back_off($past, DAY_IN_SECONDS));
+        }
+    }
+
+    /** One of the order's pages, as last read back, has money on its way, held, or part paid while open, and the order still waits. */
+    private static function watched($order_id)
+    {
+        if (! in_array(self::status($order_id), ['pending', 'processing'], true)) {
+            return false;
+        }
+        foreach (self::states($order_id) as $state) {
+            [$status, $payment] = array_pad(explode(':', $state, 2), 2, '');
+            if (in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && $status === 'open')) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * A payment on its way, held for review, or part paid on a page still
+     * open, for an order still waiting: read back again, further apart the
+     * longer ago its page ended, for 14 days, so it is recorded once final
+     * (or accepted in the Orboni dashboard) even when no webhook comes.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function keep_watching($order_id, array $session)
+    {
+        $payment = (string) ($session['payment_status'] ?? '');
+        $on_its_way = in_array($payment, ['processing', 'held'], true) || ($payment === 'partially_paid' && ($session['status'] ?? '') === 'open');
+        $order = $on_its_way ? self::get($order_id) : null;
+        if (! $order || ! self::belongs($order, $session) || ! in_array(self::status($order_id), ['pending', 'processing'], true)) {
+            return;
+        }
+
+        $since = time() - (int) ($session['expires_at'] ?? 0);
+        if ($since < self::WATCH_DAYS * DAY_IN_SECONDS) {
+            self::add_check($order_id, time() + self::back_off($since, self::WATCH_LONGEST * MINUTE_IN_SECONDS));
         }
     }
 
@@ -335,9 +422,25 @@ class Orboni_LP_Orders
             return;
         }
 
+        self::read_back($order_id);
+    }
+
+    /**
+     * The order's newest pages read back and applied now, the oldest of them
+     * first.
+     *
+     * @return bool false when one of them could not be (Orboni did not
+     *              answer, another request has the order, a step failed)
+     */
+    public static function read_back($order_id)
+    {
+        $read = true;
         foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
-            self::sync($order_id, $id);
+            [$result] = self::sync($order_id, $id);
+            $read = $read && in_array($result, ['applied', 'duplicate', 'gone'], true);
         }
+
+        return $read;
     }
 
     /**
@@ -408,9 +511,14 @@ class Orboni_LP_Orders
     }
 
     /**
-     * The order's current payment page may still be paid, as far as the
-     * site knows without asking Orboni: made, not past its end, and not read
-     * back closed or paid.
+     * The order's current payment page is open, as far as the site knows
+     * without asking Orboni: made, not past its end, and not read back closed
+     * or paid. Past its end, Orboni may still complete a late payment on it
+     * for a day; however the order turns Cancelled, such a page is closed too
+     * ({@see cancelled()}), so that money is held for the merchant's review
+     * instead of completing a cancelled order. Money Orboni saw on it since
+     * the last read-back is not known here: the student's Cancel reads the
+     * pages back first while that day lasts ({@see late()}).
      */
     public static function page_open($order_id)
     {
@@ -424,43 +532,127 @@ class Orboni_LP_Orders
     }
 
     /**
+     * The order's newest page ended less than LATE_HOURS ago, or has not
+     * ended: Orboni may still take a payment on it, or have seen one since
+     * it was last read back.
+     */
+    public static function late($order_id)
+    {
+        return (int) self::meta($order_id, self::META_EXPIRES) > time() - self::LATE_HOURS * HOUR_IN_SECONDS;
+    }
+
+    /**
      * An order turned Cancelled (LearnPress's Cancel, an admin, another
-     * plugin): its payment pages that may still be open are closed at
-     * Orboni, so nobody pays an order that no longer waits for it.
+     * plugin): its pages that can still be paid are closed at Orboni — the
+     * open ones, and those that ran out less than a day ago, on which Orboni
+     * would still complete a late payment. Money that still arrives on a
+     * closed page is held for the merchant's review in the Orboni dashboard,
+     * never completed; a page paid meanwhile stays paid, and the webhook or a
+     * check says so on the order.
+     *
+     * Never a page money is on its way to: closed, a payment sent in time
+     * would be held too. LearnPress has cancelled the order by now, so that
+     * page is left as it is, and a note names it. Nor one that cannot be read
+     * just now: a note asks the merchant to look at it, and nothing tries
+     * again. A page seen run out, of an order whose newest page ended over
+     * LATE_HOURS ago, cannot be paid any more and is not asked about, so
+     * cancelling old orders in bulk reads nothing.
      *
      * @param  int  $order_id
      */
     public static function cancelled($order_id)
     {
         $order_id = (int) $order_id;
-        if ((string) self::meta($order_id, '_payment_method') !== Orboni_LP_Settings::ID || Orboni_LP_Settings::secret_key() === '') {
+        if (self::sessions($order_id) === [] || Orboni_LP_Settings::secret_key() === '') {
             return;
         }
 
         $api = new Orboni_LP_Api(Orboni_LP_Settings::secret_key());
         $states = self::states($order_id);
+        $ended = ! self::late($order_id);
         foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
             $state = (string) ($states[$id] ?? '');
-            if (strpos($state, 'expired:') === 0 || strpos($state, 'complete:') === 0) {
+            if (strpos($state, 'complete:') === 0 || ($ended && strpos($state, 'expired:') === 0)) {
+                continue;
+            }
+            $session = $api->get_session($id);
+            if (is_wp_error($session)) {
+                // Orboni has no such page: nothing to close.
+                if (! Orboni_LP_Gateway::not_found($session)) {
+                    Orboni_LP_Log::error(sprintf('Order %d: cancelled, but session %s could not be read: %s', $order_id, $id, $session->get_error_message()));
+                    self::note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The order was cancelled, but its Orboni payment page %s could not be checked, so it was not closed. Check it in the Orboni dashboard, and close it there if it can still be paid.', 'orboni-for-learnpress'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            if (self::money_on_its_way($session)) {
+                self::note($order_id, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('The order was cancelled, but money for it is on its way to, or has arrived on, its Orboni payment page %s, which was left as it is, so that payment is not held for review. Check it in the Orboni dashboard.', 'orboni-for-learnpress'),
+                    $id
+                ));
+
+                continue;
+            }
+            if (! self::payable($session)) {
                 continue;
             }
             $closed = $api->expire_session($id);
             if (is_wp_error($closed)) {
-                Orboni_LP_Log::error(sprintf('Order %d: cancelled, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                if (! Orboni_LP_Gateway::not_found($closed)) {
+                    Orboni_LP_Log::error(sprintf('Order %d: cancelled, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                    self::note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The order was cancelled, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so it cannot be paid.', 'orboni-for-learnpress'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            // Orboni leaves a page it cannot close as it is: said only once it is closed.
+            if (($closed['status'] ?? '') === 'expired' && ! empty($closed['closed_at'])) {
                 self::note($order_id, sprintf(
                     /* translators: %s: Orboni checkout session id */
-                    __('The order was cancelled, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard, so it cannot be paid.', 'orboni-for-learnpress'),
-                    $id
-                ));
-            } elseif (($closed['status'] ?? '') === 'expired') {
-                // Paid meanwhile, it stays paid: the webhook or a check says so on the order.
-                self::note($order_id, sprintf(
-                    /* translators: %s: Orboni checkout session id */
-                    __('The order was cancelled: its Orboni payment page %s is closed, so it can no longer be paid.', 'orboni-for-learnpress'),
+                    __('The order was cancelled: its Orboni payment page %s is closed, so it can no longer be paid. A payment that still arrives on it is held for your review in the Orboni dashboard.', 'orboni-for-learnpress'),
                     $id
                 ));
             }
         }
+    }
+
+    /**
+     * A page Orboni may still complete a payment on: open, or ran out less
+     * than LATE_HOURS ago and not closed since; not one held for the
+     * merchant's review, which Orboni does not close.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function payable(array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+
+        return empty($session['needs_review']) && ($status === 'open'
+            || ($status === 'expired' && empty($session['closed_at']) && (int) ($session['expires_at'] ?? 0) > time() - self::LATE_HOURS * HOUR_IN_SECONDS));
+    }
+
+    /**
+     * Money on its way on the page, at any age (processing), part of it on a
+     * page still open, or all of it there and not recorded yet: a page that
+     * is never closed.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function money_on_its_way(array $session)
+    {
+        $status = (string) ($session['status'] ?? '');
+        $payment = (string) ($session['payment_status'] ?? '');
+
+        return $payment === 'processing' || ($payment === 'partially_paid' && $status === 'open') || ($status === 'complete' && $payment === 'paid');
     }
 
     /**

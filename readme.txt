@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.1
 Requires PHP: 7.4
 Requires Plugins: learnpress
-Stable tag: 1.0.0
+Stable tag: 1.0.1
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -31,14 +31,14 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 * The student picks "Crypto" at checkout and is sent to Orboni's payment page, in their language, with the course and the order's total in your site's currency.
 * The page shows the exact amount in the chosen coin, an address and a QR code, and follows the transfer on the chain.
 * Orboni tells your site with a signed webhook, and the order moves on: Pending while the payment confirms, then Completed — LearnPress enrols the student and sends its emails.
-* Without a webhook the plugin still reads the payment back when the student returns to your site, and checks again by itself a few minutes later.
+* Without a webhook the plugin still reads the payment back when the student returns to your site, and checks again by itself: a few minutes after the payment page opens and after it expires, until a day after it expired (Orboni still completes a payment that arrives that late), and every few hours for up to 14 days while a payment is on its way or held for your review.
 
 **Built for real orders**
 
 * Underpaid payments, and payments held for your review, keep the order Pending with a note, so nobody is enrolled by mistake. A reversed payment marks the order Failed, which ends the enrolment until it is paid again. An overpaid order is completed, and a note says how much arrived.
 * An order whose payment page ran out stays Pending, and the student pays it again from its "Pay with crypto" link, in their profile's orders or on the order's page. The same payment page comes back while it has more than five minutes left.
-* The payment page's back link closes the page and brings the student back to the order's page, to pay with crypto again or buy the course another way.
-* LearnPress's Cancel is not offered on an order while its payment page is open or money for it has arrived, and an order cancelled any other way has its open payment page closed, so nobody pays an order that no longer waits for it.
+* The payment page's back link closes the page while nothing is paid on it and brings the student back to the order's page, to pay with crypto again or buy the course another way. A page with a payment confirming, or one that has just run out, is not closed, so a payment sent in time is never held for review.
+* LearnPress's Cancel is not offered on an order while its payment page is open or money for it has arrived, and for a day after the page ran out it checks the payment again first, so a payment that arrived since keeps the order. However an order is cancelled, its payment pages that can still be paid are closed at Orboni, a page that ran out less than a day ago included, so nobody pays an order that no longer waits for it: money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way is left open, and a note on the order names it.
 * The order's page and the profile's orders say when a payment is on its way.
 * Test keys let you try the whole flow before you take real payments.
 
@@ -92,7 +92,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student checks out with "Crypto", or pays an order again from its "Pay with crypto" link**, the plugin sends Orboni the order's total and currency, the courses' titles, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, after it expires, and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student leaves the payment page by its back link, the plugin asks Orboni to close that page, and when an order is cancelled, to close its pages that may still be open.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires (up to 14 days while a payment is on its way or held for your review), and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student cancels an order whose payment page ran out less than a day ago, the plugin asks Orboni for its status first. When the student leaves the payment page by its back link with nothing paid on it, the plugin asks Orboni to close that page, and when an order is cancelled, to close its pages that can still be paid.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-learnpress/v1/webhook`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -106,6 +106,14 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its notes.
 
 == Changelog ==
+
+= 1.0.1 =
+* Without a webhook, a payment that arrives up to a day after its payment page expired is still recorded: Orboni completes such a payment, and the scheduled checks now go on for a day after the page expires instead of 65 minutes.
+* A payment still on its way, or held for your review, is checked again every few hours for up to 14 days, so it is recorded once final or once you accept it, even without a webhook, and even when a check fails along the way.
+* A cancelled order also has its payment page closed at Orboni when the page ran out less than a day ago: money that still arrives on it is held for your review instead of completing a cancelled order. A page with a payment on its way, or held for your review, is left as it is, and a page that cannot be checked is not closed blind: a note on the order names it. An order whose pages all ran out over a day ago is cancelled without asking Orboni.
+* LearnPress's Cancel, for a day after the payment page ran out, checks the payment again first: a payment Orboni saw since keeps the order, or completes it.
+* The back link closes the payment page only while nothing is paid on it: a page with a payment confirming, or one that has run out, is no longer closed, which held a payment sent in time for review.
+* A payment page Orboni has no record of (made with a key of the other mode) counts as one that ran out unpaid, and is not checked again and again.
 
 = 1.0.0 =
 * First release: LearnPress's own checkout for courses at a one-time price, for students and guests, prices in 37 currencies, read-backs without a webhook, paying a pending order again from its "Pay with crypto" link.

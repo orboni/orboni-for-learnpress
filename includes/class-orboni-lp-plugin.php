@@ -13,7 +13,8 @@ defined('ABSPATH') || exit;
  * (4.5's makes a new one each time); an order left unpaid is paid again by
  * its own "Pay with crypto" link, which opens its payment page (the same
  * one while it is open). LearnPress's own Cancel is kept from an order
- * while its page is open or money for it arrived.
+ * while its page is open or money for it arrived, and reads the order's
+ * pages back first while Orboni may still take a late payment on them.
  */
 class Orboni_LP_Plugin
 {
@@ -77,9 +78,13 @@ class Orboni_LP_Plugin
      * name one of its own) is read and applied first, so the order is right
      * even before the webhook comes, or without one; then: paid →
      * LearnPress's own page for the order; on its way → that page, saying
-     * so; still open → the same payment page; ran out → that page, with a
-     * link to pay again. By the page's back link that page is closed first,
-     * and no other.
+     * so; still open → the same payment page; ran out, or Orboni has no such
+     * page → that page, with a link to pay again. By the page's back link
+     * that page, and no other, is closed while it is open with nothing paid
+     * on it. Never a page money is on its way to (its "Cancel and go back"
+     * shows while a payment confirms), nor one that ran out (its "Back to the
+     * store", while a transfer sent at its last second may still come):
+     * closed, that payment would be held for review.
      */
     public static function on_return()
     {
@@ -112,20 +117,29 @@ class Orboni_LP_Plugin
         $id = in_array($from, Orboni_LP_Orders::sessions($order_id), true) ? $from : (string) Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_SESSION);
         $secret = Orboni_LP_Settings::secret_key();
         $session = null;
+        $result = '';
         if ($id !== '' && $secret !== '' && (self::open($order_id) || Orboni_LP_Orders::unfinished($order_id))) {
             $api = new Orboni_LP_Api($secret);
-            if ($action === 'cancel') {
-                // Refused when it is closed already (it ran out, or was paid): read below as it is.
-                $api->expire_session($id);
-            }
             [$result, $session] = Orboni_LP_Orders::sync($order_id, $id);
+            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
+                // Left with nothing paid on it: closed, so nothing arrives on it later.
+                $closed = $api->expire_session($id);
+                if (is_wp_error($closed)) {
+                    Orboni_LP_Log::error(sprintf('Order %d: the student went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                } else {
+                    // Paid in the meantime, it is answered as it is: the order follows that.
+                    [$result, $read] = Orboni_LP_Orders::sync($order_id, $id);
+                    $session = is_array($read) ? $read : $closed;
+                    if (! empty($closed['closed_at'])) {
+                        Orboni_LP_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-learnpress'));
+                    }
+                }
+            }
             if ($result === 'busy') {
                 // The webhook is applying it: read only to tell the student.
                 $read = $api->get_session($id);
+                $result = is_wp_error($read) && Orboni_LP_Gateway::not_found($read) ? 'gone' : $result;
                 $session = is_wp_error($read) ? null : $read;
-            }
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'expired' && ($session['payment_status'] ?? '') === 'unpaid') {
-                Orboni_LP_Orders::note($order_id, __('The student left the Orboni payment page by its back link; the page was closed.', 'orboni-for-learnpress'));
             }
         }
 
@@ -143,8 +157,9 @@ class Orboni_LP_Plugin
         if ($action === 'return' && Orboni_LP_Gateway::reusable($session) && $session['id'] === $id) {
             Orboni_LP_Gateway::redirect_to($session['url']);
         }
-        if (! is_array($session) && $id !== '' && $secret !== '') {
-            // Orboni could not be read: nothing is said to be paid or not.
+        // Orboni could not be read: nothing is said to be paid or not. It has no such page
+        // (`gone`): nothing can be paid on it, and the student is told as of a page that ran out.
+        if (! is_array($session) && $result !== 'gone' && $id !== '' && $secret !== '') {
             self::to_order_page($order, 'checking');
         }
 
@@ -320,6 +335,13 @@ class Orboni_LP_Plugin
      * A Cancel link opened anyway (a tab opened before the page, a link
      * kept): refused for such an order, as LearnPress refuses one it cannot
      * cancel, before LearnPress's own handler cancels it.
+     *
+     * The link is offered on what was last read back. While the order's
+     * newest page ended less than a day ago, Orboni may have seen a transfer
+     * since (the read-backs are hours apart by then), or still take a late
+     * one: its pages are read back first, and a payment found keeps the
+     * order, or completes it, when LearnPress's own handler then refuses the
+     * Cancel. Pages that cannot be read just now keep it too.
      */
     public static function refuse_cancel()
     {
@@ -331,14 +353,30 @@ class Orboni_LP_Plugin
         $order_id = absint(wp_unslash($_REQUEST['cancel-order']));
         // phpcs:enable WordPress.Security.NonceVerification.Recommended
         $order = Orboni_LP_Orders::get($order_id);
-        if (! $order || ! in_array(get_current_user_id(), $order->get_users(), true) || Orboni_LP_Orders::status($order_id) !== 'pending' || ! self::kept($order_id)) {
+        if (! $order || ! in_array(get_current_user_id(), $order->get_users(), true) || Orboni_LP_Orders::status($order_id) !== 'pending'
+            || (string) Orboni_LP_Orders::meta($order_id, '_payment_method') !== Orboni_LP_Settings::ID) {
+            return;
+        }
+        if (! self::kept($order_id) && Orboni_LP_Orders::late($order_id) && Orboni_LP_Settings::secret_key() !== '') {
+            if (! Orboni_LP_Orders::read_back($order_id)) {
+                self::refuse(__('Your crypto payment could not be checked just now, so this order cannot be cancelled yet. Please try again in a few minutes.', 'orboni-for-learnpress'));
+            }
+            // Paid meanwhile, it is completed now: LearnPress's own handler refuses the Cancel.
+            if (Orboni_LP_Orders::status($order_id) !== 'pending') {
+                return;
+            }
+        }
+        if (! self::kept($order_id)) {
             return;
         }
 
-        learn_press_set_message([
-            'status' => 'error',
-            'content' => __('This order cannot be cancelled while its crypto payment page is open or a payment for it has arrived.', 'orboni-for-learnpress'),
-        ]);
+        self::refuse(__('This order cannot be cancelled while its crypto payment page is open or a payment for it has arrived.', 'orboni-for-learnpress'));
+    }
+
+    /** Back to the profile's orders, saying why the order was not cancelled. */
+    private static function refuse($why)
+    {
+        learn_press_set_message(['status' => 'error', 'content' => $why]);
         wp_safe_redirect(learn_press_user_profile_link(get_current_user_id(), LP_Settings::instance()->get('profile_endpoints.orders', 'orders')));
         exit;
     }
@@ -374,7 +412,7 @@ class Orboni_LP_Plugin
         }
         $webhook = Orboni_LP_Settings::saved_webhook_secret();
         if ($webhook !== '' && Orboni_LP_Settings::webhook_secret() === '') {
-            $notices[] = ['error', __('The webhook signing secret starts with whsec_: until it does, webhooks are refused, and orders are completed only when the student comes back or by a check a few minutes later.', 'orboni-for-learnpress')];
+            $notices[] = ['error', __('The webhook signing secret starts with whsec_: until it does, webhooks are refused, and orders are completed only when the student comes back or at the next scheduled check, which can be hours later.', 'orboni-for-learnpress')];
         }
         if (Orboni_LP_Settings::is_test_key()) {
             $notices[] = ['info', __('Crypto is in test mode: a test key makes test payments only. Open the payment page while signed in to your Orboni dashboard to simulate one.', 'orboni-for-learnpress')];

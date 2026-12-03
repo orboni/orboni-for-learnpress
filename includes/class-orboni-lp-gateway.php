@@ -103,7 +103,7 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
                 'type' => 'password',
                 'desc' => esc_html__('In the Orboni dashboard, Developers → Webhooks: add an endpoint at this address, then paste its signing secret (whsec_…) here:', 'orboni-for-learnpress')
                     .' <code>'.esc_html(Orboni_LP_Webhook::url()).'</code><br>'
-                    .esc_html__('Orders are completed without it too, when the student comes back from the payment page and by checks a few minutes later; with it, at once.', 'orboni-for-learnpress'),
+                    .esc_html__('Orders are completed without it too, when the student comes back from the payment page or at the next scheduled check, which can be hours later; with it, at once.', 'orboni-for-learnpress'),
             ],
             [
                 'title' => __('Debug log', 'orboni-for-learnpress'),
@@ -244,7 +244,7 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
     }
 
     /** Orboni has no such session (another key's mode, a site moved): nothing can be paid on it. */
-    private static function not_found(WP_Error $error)
+    public static function not_found(WP_Error $error)
     {
         $data = $error->get_error_data();
 

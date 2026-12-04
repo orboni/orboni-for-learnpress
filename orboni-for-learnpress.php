@@ -4,7 +4,7 @@
  * Plugin Name:       Orboni for LearnPress
  * Plugin URI:        https://orboni.com/docs/learnpress
  * Description:       Sell courses for crypto — USDT, USDC, BTC, ETH and more — paid straight to your own wallets. A payment method for LearnPress's checkout; Orboni never holds your money.
- * Version:           1.0.1
+ * Version:           1.0.2
  * Requires at least: 6.5
  * Requires PHP:      7.4
  * Requires Plugins:  learnpress
@@ -16,7 +16,7 @@
  */
 defined('ABSPATH') || exit;
 
-define('ORBONI_LP_VERSION', '1.0.1');
+define('ORBONI_LP_VERSION', '1.0.2');
 define('ORBONI_LP_FILE', __FILE__);
 define('ORBONI_LP_DIR', plugin_dir_path(__FILE__));
 define('ORBONI_LP_URL', plugin_dir_url(__FILE__));

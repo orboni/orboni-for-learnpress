@@ -556,7 +556,10 @@ class Orboni_LP_Orders
      * just now: a note asks the merchant to look at it, and nothing tries
      * again. A page seen run out, of an order whose newest page ended over
      * LATE_HOURS ago, cannot be paid any more and is not asked about, so
-     * cancelling old orders in bulk reads nothing.
+     * cancelling old orders in bulk reads nothing. Each page is asked once,
+     * with a short wait, inside the request that cancels: once Orboni is not
+     * reached, no other page of that request is asked, and each page left
+     * unread gets its note.
      *
      * @param  int  $order_id
      */
@@ -567,7 +570,7 @@ class Orboni_LP_Orders
             return;
         }
 
-        $api = new Orboni_LP_Api(Orboni_LP_Settings::secret_key());
+        $api = new Orboni_LP_Api(Orboni_LP_Settings::secret_key(), true);
         $states = self::states($order_id);
         $ended = ! self::late($order_id);
         foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {

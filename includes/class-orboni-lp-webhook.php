@@ -80,6 +80,10 @@ class Orboni_LP_Webhook
             return self::answer(200, 'ignored');
         }
 
+        // Orboni waits for the answer: what completing the order would close is closed apart from it.
+
+        Orboni_LP_Orders::answering();
+
         [$result] = Orboni_LP_Orders::sync((int) $reference, $id, $type, (string) ($event['id'] ?? ''));
         Orboni_LP_Log::info(sprintf('Webhook %s, order %d: %s.', $type, $reference, $result));
 

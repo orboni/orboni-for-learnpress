@@ -265,8 +265,10 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
         $priced = $amount.strtolower($currency);
 
         // Opened again for the same amount: the session still open is reused,
-        // unless it has run out or is about to (REUSE_MIN_SECONDS).
-        if (self::reusable($current) && (string) Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_AMOUNT) === $priced) {
+        // unless it has run out or is about to (REUSE_MIN_SECONDS). One with a coin
+        // chosen on it, whatever time it has left: the student may be paying it.
+        if ((self::reusable($current) || (Orboni_LP_Orders::picking($order, $current) && is_string($current['url'] ?? null)))
+            && (string) Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_AMOUNT) === $priced) {
             Orboni_LP_Log::info(sprintf('Order %d: session %s reused.', $order_id, $current['id']));
 
             return $current['url'];
@@ -440,7 +442,11 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
         return implode(', ', array_unique($names));
     }
 
-    /** At most `$max` characters, cut at a word with an ellipsis. */
+    /**
+     * At most `$max` characters, cut at a word with an ellipsis. Only the
+     * multibyte functions WordPress provides without mbstring
+     * (`mb_strlen()`, `mb_substr()`); the space looked for is one byte.
+     */
     private static function fit($text, $max)
     {
         $text = trim((string) preg_replace('/\s+/u', ' ', (string) $text), " \t\n\r\0\x0B");
@@ -448,9 +454,9 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
             return $text;
         }
         $cut = mb_substr($text, 0, $max - 1);
-        $space = mb_strrpos($cut, ' ');
-        if ($space !== false && $space > $max / 2) {
-            $cut = mb_substr($cut, 0, $space);
+        $space = strrpos($cut, ' ');
+        if ($space !== false && mb_strlen(substr($cut, 0, $space)) > $max / 2) {
+            $cut = substr($cut, 0, $space);
         }
 
         return rtrim($cut, ' ,.;:').'…';

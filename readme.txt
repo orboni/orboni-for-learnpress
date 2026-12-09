@@ -2,10 +2,10 @@
 Contributors: orboni
 Tags: crypto, cryptocurrency, usdt, bitcoin, learnpress
 Requires at least: 6.5
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
 Requires Plugins: learnpress
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -35,10 +35,12 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 
 **Built for real orders**
 
-* Underpaid payments, and payments held for your review, keep the order Pending with a note, so nobody is enrolled by mistake. A reversed payment marks the order Failed, which ends the enrolment until it is paid again. An overpaid order is completed, and a note says how much arrived.
-* An order whose payment page ran out stays Pending, and the student pays it again from its "Pay with crypto" link, in their profile's orders or on the order's page. The same payment page comes back while it has more than five minutes left.
-* The payment page's back link closes the page while nothing is paid on it and brings the student back to the order's page, to pay with crypto again or buy the course another way. A page with a payment confirming, or one that has just run out, is not closed, so a payment sent in time is never held for review.
-* LearnPress's Cancel is not offered on an order while its payment page is open or money for it has arrived, and for a day after the page ran out it checks the payment again first, so a payment that arrived since keeps the order. However an order is cancelled, its payment pages that can still be paid are closed at Orboni, a page that ran out less than a day ago included, so nobody pays an order that no longer waits for it: money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way is left open, and a note on the order names it.
+* Underpaid payments, and payments held for your review, keep the order Pending with a note, so nobody is enrolled by mistake. If money on its way, held, part paid, or paid short of a total that grew since, then leaves the chain or is never confirmed, a note says so and you get an email, on any page of the order: one that waits is still to be paid, and one already completed or cancelled is left as it is. A reversed payment marks the order Failed, which ends the enrolment until it is paid again. An overpaid order is completed, and a note says how much arrived.
+* An order paid with crypto and then set back to Pending, Processing, Cancelled or Failed gets a note and an email. A change made on its screen says whether that screen was opened before the payment, which saves the status it showed (then it asks you to set the order back); any other change asks you to check it.
+* Once an order is completed, by a crypto payment or by hand, its other payment pages are closed while nobody has begun paying them, so it cannot be paid twice. A page where the student has chosen a coin, or with money on its way, stays open: if it is paid as well, a note and an email ask you to send that payment back. Money held for your review or part paid on another page of a paid order, money that arrives for an order that no longer waits for it, and more money after it was paid that Orboni's webhook reports, get a note and an email too. Part of a payment on a page that would still pay the order (one whose money left the chain) is said as such: the page asks the student for the rest, and nothing is to be sent back yet.
+* An order whose payment page ran out stays Pending, and the student pays it again from its "Pay with crypto" link, in their profile's orders or on the order's page. The same payment page comes back while it has more than five minutes left, or whatever time it has left once the student has chosen a coin on it.
+* The payment page's back link closes the page while nothing is paid and no coin is chosen on it, and brings the student back to the order's page, to pay with crypto again or buy the course another way. A page with a payment confirming, or one that has just run out, is not closed, so a payment sent in time is never held for review. A page where the student has chosen a coin is left open, since they may have sent the payment from an exchange, and a note says so. Orboni's payment page chooses the coin by itself when it offers a single coin on a single network, so then the back link leaves the page open.
+* LearnPress's Cancel is not offered on an order while its payment page is open or money for it has arrived, nor for an hour after a page where the student chose a coin ran out (a payment sent from an exchange may still arrive), and for a day after the page ran out it checks the payment again first, so a payment that arrived since keeps the order. However an order is cancelled, its payment pages that can still be paid are closed at Orboni, a page that ran out less than a day ago included, so nobody pays an order that no longer waits for it: money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way is left open, and a note on the order names it.
 * The order's page and the profile's orders say when a payment is on its way.
 * Test keys let you try the whole flow before you take real payments.
 
@@ -92,7 +94,7 @@ Yes. Each site adds its own webhook endpoint, and each one acts only on its own 
 This plugin connects to Orboni (https://orboni.com), the payment service it exists for. Without it the plugin does nothing.
 
 * **When a student checks out with "Crypto", or pays an order again from its "Pay with crypto" link**, the plugin sends Orboni the order's total and currency, the courses' titles, the order's number, your site's name, the student's email address and language, the addresses to return the student to, the order's id and a short hash of your site's address (to tell your sites apart). Orboni uses them to draw the payment page and to send the student a receipt.
-* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires (up to 14 days while a payment is on its way or held for your review), and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student cancels an order whose payment page ran out less than a day ago, the plugin asks Orboni for its status first. When the student leaves the payment page by its back link with nothing paid on it, the plugin asks Orboni to close that page, and when an order is cancelled, to close its pages that can still be paid.
+* **When the student returns, when a webhook arrives, and in scheduled checks after the payment page is opened, for a day after it expires (up to 14 days while a payment is on its way or held for your review), and for two days after it is paid**, the plugin asks Orboni for the payment's status by its session id. When the student cancels an order whose payment page ran out less than a day ago, the plugin asks Orboni for its status first. When the student leaves the payment page by its back link with nothing paid and no coin chosen on it, the plugin asks Orboni to close that page; when an order is completed, to close its other pages that are open with nothing paid and no coin chosen (not one it last saw paid or run out), after the request that completed it or, when Orboni's webhook did, in a scheduled event of its own; and when an order is cancelled, to close its pages that can still be paid.
 * **Orboni sends your site webhooks** about the payment to `/wp-json/orboni-learnpress/v1/webhook`, signed with your endpoint's secret.
 * The student pays on Orboni's own payment page at `https://orboni.com/pay/…`.
 
@@ -106,6 +108,15 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its notes.
 
 == Changelog ==
+
+= 1.0.3 =
+* The payment page's back link no longer closes a page where the student has chosen a coin, since they may have sent the payment from an exchange (it stays open, with a note, once), nor one past its time. "Pay with crypto" goes back to a page with a coin chosen instead of opening a second one beside it. The student cannot cancel the order until an hour after such a page ran out.
+* A payment page of another site or another order (in a copy of your site's database, say) is never closed from your site.
+* Once an order is completed (by a crypto payment or by hand), its other payment pages are closed while nobody has begun paying them, so the order cannot be paid twice. A page where the student has chosen a coin, or with money on its way, stays open. When Orboni's webhook completed the order, the pages are closed by a scheduled event, so the webhook's answer never waits for them.
+* A second payment on an order already paid, more money after it was paid (as Orboni's webhook reports it), money held for your review or part paid on another of its payment pages, money that arrives for an order that no longer waits for it, and money that leaves the chain or is never confirmed, on any of its pages, now email you too, besides the note on the order, which says the money left when it does. Money on its way to another payment page of a completed order gets a note. Part of a payment on a page that would still pay the order is said as such, with nothing to send back yet.
+* An order paid with crypto and set back to another status gets a note and an email, saying whether its screen was opened before the payment (and asking you to set it back), or asking you to check another change.
+* Uninstalling also removes the closes a busy request had kept for later, and any lock an interrupted request left.
+* Long course titles are shortened for the payment page without PHP's mbstring extension, which WordPress does not require.
 
 = 1.0.2 =
 * While Orboni cannot be reached, cancelling orders, one or many, no longer waits for Orboni page after page (up to 40 seconds each): each payment page is asked once, with a five-second wait, and once Orboni does not answer, the rest of that request's pages are not asked. Each page left unread gets its note, asking you to check it in the Orboni dashboard; none is ever closed unread.

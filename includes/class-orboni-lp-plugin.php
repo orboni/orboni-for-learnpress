@@ -28,7 +28,7 @@ class Orboni_LP_Plugin
     public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
 
     /** The notices it shows: its own, and the gateway's refusals. */
-    private const NOTICES = ['cancelled', 'expired', 'checking', 'moving', 'part_paid', 'unavailable', 'minimum', 'minimum_usd', 'amount', 'currency', 'subscription', 'closed'];
+    private const NOTICES = ['cancelled', 'left_open', 'expired', 'checking', 'moving', 'part_paid', 'unavailable', 'minimum', 'minimum_usd', 'amount', 'currency', 'subscription', 'closed'];
 
     public static function register()
     {
@@ -80,11 +80,14 @@ class Orboni_LP_Plugin
      * LearnPress's own page for the order; on its way → that page, saying
      * so; still open → the same payment page; ran out, or Orboni has no such
      * page → that page, with a link to pay again. By the page's back link
-     * that page, and no other, is closed while it is open with nothing paid
-     * on it. Never a page money is on its way to (its "Cancel and go back"
-     * shows while a payment confirms), nor one that ran out (its "Back to the
-     * store", while a transfer sent at its last second may still come):
-     * closed, that payment would be held for review.
+     * that page, and no other, is closed while nobody may be paying it (this
+     * order's, open, nothing paid, within its time, no coin chosen on it).
+     * Never a page money is on its way to (its "Cancel and go back" shows
+     * while a payment confirms), nor one that ran out (its "Back to the
+     * store", while a transfer sent at its last second may still come), nor
+     * one with a coin chosen on it (the student may have sent from an
+     * exchange), which is left open with a note: closed, that payment would
+     * be held for review.
      */
     public static function on_return()
     {
@@ -118,11 +121,22 @@ class Orboni_LP_Plugin
         $secret = Orboni_LP_Settings::secret_key();
         $session = null;
         $result = '';
+        $spared = false;
         if ($id !== '' && $secret !== '' && (self::open($order_id) || Orboni_LP_Orders::unfinished($order_id))) {
             $api = new Orboni_LP_Api($secret);
             [$result, $session] = Orboni_LP_Orders::sync($order_id, $id);
-            if ($action === 'cancel' && $result === 'applied' && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid') {
-                // Left with nothing paid on it: closed, so nothing arrives on it later.
+            if ($action === 'cancel' && $result === 'applied' && Orboni_LP_Orders::picking($order, $session)) {
+                // An address was shown: the student may have sent to it from an exchange. Left open; said once.
+                $spared = true;
+                if (Orboni_LP_Orders::spare($order_id, $id)) {
+                    Orboni_LP_Orders::note($order_id, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('The student went back from the Orboni payment page %s after choosing a coin on it, so it was left open: they may have sent the payment from an exchange. A payment that arrives on it still completes this order.', 'orboni-for-learnpress'),
+                        $id
+                    ));
+                }
+            } elseif ($action === 'cancel' && $result === 'applied' && Orboni_LP_Orders::untouched($order, $session)) {
+                // Nobody may be paying it: closed, so nothing arrives on it later.
                 $closed = $api->expire_session($id);
                 if (is_wp_error($closed)) {
                     Orboni_LP_Log::error(sprintf('Order %d: the student went back, but session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
@@ -161,6 +175,10 @@ class Orboni_LP_Plugin
         // (`gone`): nothing can be paid on it, and the student is told as of a page that ran out.
         if (! is_array($session) && $result !== 'gone' && $id !== '' && $secret !== '') {
             self::to_order_page($order, 'checking');
+        }
+
+        if ($spared) {
+            self::to_order_page($order, 'left_open');
         }
 
         self::to_order_page($order, $action === 'cancel' ? 'cancelled' : 'expired');
@@ -270,6 +288,9 @@ class Orboni_LP_Plugin
             case 'cancelled':
                 return __('The crypto payment was cancelled. Your order is kept: pay it with crypto here, or buy the course again from its page to pay another way.', 'orboni-for-learnpress');
 
+            case 'left_open':
+                return __('The payment page was left open, since a coin was chosen on it: a payment sent to it still completes this order. To go back to it, pay with crypto here.', 'orboni-for-learnpress');
+
             case 'expired':
                 return __('The payment page closed before a payment arrived. Your order is kept: pay it again here.', 'orboni-for-learnpress');
 
@@ -308,15 +329,18 @@ class Orboni_LP_Plugin
 
     /**
      * A crypto order the student may not cancel: its page may still be paid,
-     * or money for it arrived or is on its way. Cancelled, it would be paid
-     * and nobody enrolled.
+     * money for it arrived or is on its way, or a coin was chosen on one of
+     * its pages that is open or ran out less than an hour ago (a transfer
+     * sent from an exchange may not be seen yet). Cancelled, it would be
+     * paid and nobody enrolled, or the payment held for review.
      */
     private static function kept($order_id)
     {
         $order_id = (int) $order_id;
 
         return (string) Orboni_LP_Orders::meta($order_id, '_payment_method') === Orboni_LP_Settings::ID
-            && (Orboni_LP_Orders::page_open($order_id) || Orboni_LP_Orders::waiting($order_id) || Orboni_LP_Orders::part_paid_closed($order_id));
+            && (Orboni_LP_Orders::page_open($order_id) || Orboni_LP_Orders::waiting($order_id) || Orboni_LP_Orders::part_paid_closed($order_id)
+                || Orboni_LP_Orders::coin_waits($order_id));
     }
 
     /**
@@ -368,6 +392,10 @@ class Orboni_LP_Plugin
         }
         if (! self::kept($order_id)) {
             return;
+        }
+        if (! Orboni_LP_Orders::page_open($order_id) && ! Orboni_LP_Orders::waiting($order_id) && ! Orboni_LP_Orders::part_paid_closed($order_id)) {
+            // Kept for the coin chosen on a page that ran out less than an hour ago.
+            self::refuse(__('A coin was chosen on this order\'s crypto payment page, so the order cannot be cancelled until an hour after that page ran out: a payment sent from an exchange may still arrive. Please try again later.', 'orboni-for-learnpress'));
         }
 
         self::refuse(__('This order cannot be cancelled while its crypto payment page is open or a payment for it has arrived.', 'orboni-for-learnpress'));

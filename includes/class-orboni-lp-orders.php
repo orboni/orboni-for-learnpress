@@ -22,7 +22,15 @@ defined('ABSPATH') || exit;
  *   LearnPress gives the enrolment back. Nothing else takes a paid order back;
  * - cancelled, by the student, an admin or another plugin → its pages that
  *   can still be paid, late payments included, are closed at Orboni; never
- *   one money is on its way to, which a note names instead.
+ *   one money is on its way to, which a note names instead;
+ * - completed (by one of its pages, or by hand) → its other pages that
+ *   nobody may be paying are closed at Orboni once the request ends
+ *   ({@see close_later()}); money held or part paid on one of them is
+ *   noted, with one email ({@see money_elsewhere()});
+ * - money on its way, held or part paid that Orboni then shows gone → the
+ *   order still waits, as it did; a note and one email say so;
+ * - a completed order this plugin paid, set back by a stale order screen or
+ *   another change → a note and one email ({@see set_back()}).
  *
  * LearnPress completes an order and enrols its student in steps, the
  * enrolment only on a change of the order's status, and any of them can
@@ -63,6 +71,24 @@ class Orboni_LP_Orders
 
     /** The random key the return, back and pay addresses carry. */
     public const META_TOKEN = '_orboni_token';
+
+    /** What the site's admin was emailed about, by reason: each reason once. */
+    public const META_ALERTED = '_orboni_alerted';
+
+    /** The pages the back link left open for the coin chosen on them, said once each. */
+    public const META_SPARED = '_orboni_spared';
+
+    /** The order's pages a coin was chosen on, as read back, with their end: the student's Cancel waits for them ({@see coin_waits()}). */
+    public const META_COINS = '_orboni_coins';
+
+    /** Seconds after its end that a page with a coin chosen keeps the student's Cancel away: a transfer sent from an exchange may take that long to be seen. */
+    private const COIN_SECONDS = 3600;
+
+    /** Closes a request could not do for want of the order's lock: a row each, closed by the next read-back. */
+    public const META_CLOSE = '_orboni_close';
+
+    /** The pages a webhook's request kept to close, closed apart from it (WP-Cron): its answer never waits on Orboni. */
+    public const CLOSE_HOOK = 'orboni_learnpress_close_kept';
 
     public const EVENTS_KEPT = 30;
 
@@ -138,11 +164,31 @@ class Orboni_LP_Orders
      */
     private static $wanted = [];
 
+    /** @var array<int, true> the completed orders whose other pages are closed once the request ends */
+    private static $later = [];
+
+    /** @var array<int, true> the completed orders whose other pages were kept in this request, to be closed apart from it */
+    private static $queued = [];
+
+    /** @var bool whether this request is a webhook's, which Orboni waits for: nothing here asks Orboni anything more */
+    private static $answering = false;
+
+    /** @var bool */
+    private static $hooked = false;
+
+    /** @var array<string, true> the changes of a paid order said in this request: told by two hooks, said once */
+    private static $set_back = [];
+
     public static function register()
     {
         add_action(self::CHECK_HOOK, [self::class, 'check']);
+        add_action(self::CLOSE_HOOK, [self::class, 'close_queued']);
         // Before LearnPress's own step, which runs at 10.
         add_action('learn-press/order/status-changed', [self::class, 'stepped'], 1);
+        // Completed, however: its other pages are closed once the request ends. Set back from it: said.
+        add_action('learn-press/order/status-changed', [self::class, 'status_changed'], 20, 3);
+        // A status written to the post past LearnPress (another plugin's own update), which LearnPress does not tell.
+        add_action('transition_post_status', [self::class, 'post_status'], 10, 3);
         // Last: the enrolment as it will be saved.
         add_filter('learn-press/order/user-course-data', [self::class, 'wants'], PHP_INT_MAX, 2);
         add_filter('learn-press/order/completed/update-user-item/another-case/bool', [self::class, 'handled_elsewhere'], PHP_INT_MAX, 3);
@@ -414,7 +460,7 @@ class Orboni_LP_Orders
         }
     }
 
-    /** A scheduled read-back: the order's newest pages, the oldest of them first. */
+    /** A scheduled read-back: the order's newest pages, the oldest of them first; then the pages a busy request kept to close. */
     public static function check($order_id)
     {
         $order_id = (int) $order_id;
@@ -423,6 +469,383 @@ class Orboni_LP_Orders
         }
 
         self::read_back($order_id);
+        self::close_kept($order_id);
+    }
+
+    /**
+     * The order's status changed, as LearnPress tells it.
+     *
+     * @param  int  $order_id
+     * @param  string  $old
+     * @param  string  $new
+     */
+    public static function status_changed($order_id, $old, $new)
+    {
+        if ((string) $new === 'completed' && (string) $old !== 'completed') {
+            self::close_later((int) $order_id);
+        }
+        self::set_back((int) $order_id, (string) $old, (string) $new);
+    }
+
+    /**
+     * An order's post status changed, by LearnPress or past it (another
+     * plugin writing the post's status itself, which LearnPress does not
+     * tell of). LearnPress's own changes are told twice, and said once.
+     *
+     * @param  string  $new
+     * @param  string  $old
+     * @param  WP_Post  $post
+     */
+    public static function post_status($new, $old, $post)
+    {
+        if (! $post instanceof WP_Post || $post->post_type !== LP_ORDER_CPT || $new === $old) {
+            return;
+        }
+        $new = preg_replace('/^lp-/', '', (string) $new);
+        $old = preg_replace('/^lp-/', '', (string) $old);
+        if ($new === 'completed') {
+            self::close_later((int) $post->ID);
+        }
+        self::set_back((int) $post->ID, $old, $new);
+    }
+
+    /**
+     * A completed order this plugin paid, moved by someone else to a status
+     * that waits for a payment, cancelled or failed: an order screen opened
+     * before the payment and saved after it sets back the status it showed,
+     * and only that save is said to be one; another change (another plugin,
+     * an update on purpose) is said to be one. Nothing is changed back: a
+     * note says so, and the site's admin gets one email. Not Refunded or the
+     * trash, which nobody sets by mistake, and not this plugin's own change
+     * after money left the chain, made while its step says so.
+     */
+    private static function set_back($order_id, $old, $new)
+    {
+        if ($old !== 'completed' || ! in_array($new, ['pending', 'processing', 'cancelled', 'failed'], true) || isset(self::$set_back[$order_id.':'.$new])) {
+            return;
+        }
+        try {
+            wp_cache_delete($order_id, 'post_meta');
+            [$step, $paid_by] = self::step($order_id);
+            if ($step !== self::PAID || $paid_by === '') {
+                return;
+            }
+            self::$set_back[$order_id.':'.$new] = true;
+            // LearnPress's order screen, saved. It posts the status it was opened with (WordPress's own field): another
+            // one than the order had means it was opened before the payment, and sets back what it showed.
+            $screen = is_admin() && (doing_action('save_post') || did_action('load-post.php'));
+            $shown = $screen ? self::shown_status() : '';
+            if ($screen && $shown !== '' && $shown !== $old) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "Pending", 3: the status its screen showed, e.g. "Pending" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by its screen, which was opened while the order was %3$s, before the payment, and saved after it. If that was not meant, set it back to Completed.', 'orboni-for-learnpress'),
+                    $paid_by,
+                    LP_Order::get_status_label($new),
+                    LP_Order::get_status_label($shown)
+                );
+            } elseif ($screen) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "Pending" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s on its screen.', 'orboni-for-learnpress'),
+                    $paid_by,
+                    LP_Order::get_status_label($new)
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's new status, e.g. "Pending" */
+                    __('This order was paid with crypto (Orboni payment page %1$s), and its status has just been changed to %2$s by another change than its screen (another plugin, or a change made on purpose). Check that it should not be Completed.', 'orboni-for-learnpress'),
+                    $paid_by,
+                    LP_Order::get_status_label($new)
+                );
+            }
+            self::note($order_id, $text);
+            self::alert($order_id, 'set_back:'.$paid_by.':'.$new, $text);
+        } catch (Throwable $e) {
+            // A listener of LearnPress's and WordPress's: the change itself goes on.
+            Orboni_LP_Log::error(sprintf('Order %d: set to %s after it was paid, but that could not be noted: %s', $order_id, $new, $e->getMessage()));
+        }
+    }
+
+    /** The status the order's screen was opened with, as WordPress's own field posts it, without `lp-`; an empty string when it posts none. */
+    private static function shown_status()
+    {
+        $shown = '';
+        // phpcs:ignore WordPress.Security.NonceVerification.Missing -- read inside the order screen's own save, which checked its nonce first.
+        if (isset($_POST['original_post_status']) && is_string($_POST['original_post_status'])) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Missing -- the same.
+            $shown = sanitize_key(wp_unslash($_POST['original_post_status']));
+        }
+
+        return (string) preg_replace('/^lp-/', '', $shown);
+    }
+
+    /**
+     * An email to the site's admin address, once an order and reason: what
+     * needs their attention, and the order's screen.
+     *
+     * @return bool whether it was sent now
+     */
+    private static function alert($order_id, $reason, $text)
+    {
+        $order_id = (int) $order_id;
+        wp_cache_delete($order_id, 'post_meta');
+        $alerted = self::meta($order_id, self::META_ALERTED);
+        $alerted = is_array($alerted) ? array_values(array_filter($alerted, 'is_string')) : [];
+        if (in_array($reason, $alerted, true)) {
+            return false;
+        }
+        $alerted[] = $reason;
+        self::set_meta($order_id, self::META_ALERTED, $alerted);
+
+        $order = self::get($order_id);
+        try {
+            wp_mail((string) get_option('admin_email'), sprintf(
+                /* translators: 1: site name, 2: order number, e.g. #0000000123 */
+                __('[%1$s] A crypto payment needs your attention: order %2$s', 'orboni-for-learnpress'),
+                wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
+                $order ? $order->get_order_number() : (string) $order_id
+            ), $text."\n\n".sprintf(
+                /* translators: %s: the order's screen in the admin */
+                __('The order: %s', 'orboni-for-learnpress'),
+                admin_url('post.php?post='.$order_id.'&action=edit')
+            )."\n");
+        } catch (Throwable $e) {
+            // Another plugin's mailer: the note says it all the same.
+            Orboni_LP_Log::error(sprintf('Order %d: the email to the site\'s admin failed: %s', $order_id, $e->getMessage()));
+
+            return false;
+        }
+        Orboni_LP_Log::info(sprintf('Order %d: the site\'s admin was emailed (%s).', $order_id, $reason));
+
+        return true;
+    }
+
+    /**
+     * The order's pages that nobody may be paying ({@see untouched()}),
+     * closed at Orboni apart from the request that completed it, under the
+     * order's lock: all but the page that paid it. Never a page with money
+     * on its way, a coin chosen on it, or past its time: a second payment on
+     * one of those is said ("paid as well"), with an email.
+     *
+     * A webhook's request asks Orboni nothing more (Orboni waits five
+     * seconds for its answer, and counts the ones it does not get): the
+     * pages are kept as a row ({@see META_CLOSE}) and closed by a WP-Cron
+     * event of their own ({@see CLOSE_HOOK}). Any other request closes them
+     * once what it printed is sent ({@see close_at_end()}).
+     */
+    public static function close_later($order_id)
+    {
+        $order_id = (int) $order_id;
+        // Not while no key is saved, nor for an order with no page of Orboni's.
+        if ($order_id <= 0 || Orboni_LP_Settings::secret_key() === '' || self::sessions($order_id) === [] || isset(self::$later[$order_id]) || isset(self::$queued[$order_id])) {
+            return;
+        }
+        if (self::$answering) {
+            self::$queued[$order_id] = true;
+            if (self::keep_close($order_id) && ! wp_next_scheduled(self::CLOSE_HOOK, [$order_id])) {
+                wp_schedule_single_event(time(), self::CLOSE_HOOK, [$order_id]);
+            }
+
+            return;
+        }
+        if (! self::$hooked) {
+            self::$hooked = true;
+            // After WordPress has sent what the request printed (at 1).
+            add_action('shutdown', [self::class, 'close_at_end'], 1000);
+        }
+        self::$later[$order_id] = true;
+    }
+
+    /**
+     * The answer sent and the connection let go before anything is asked of
+     * Orboni, where PHP's server can (WooCommerce's way, in its
+     * `close_http_connection()`): the session written, the request kept
+     * running after the browser leaves, then the server told the answer is
+     * complete, or what is printed pushed out.
+     */
+    private static function let_go()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+        ignore_user_abort(true);
+        if (function_exists('fastcgi_finish_request')) {
+            fastcgi_finish_request();
+        } elseif (function_exists('litespeed_finish_request')) {
+            litespeed_finish_request();
+        } else {
+            flush();
+        }
+    }
+
+    /** This request is a webhook's: what it would close is kept and closed apart from it ({@see close_later()}). */
+    public static function answering()
+    {
+        self::$answering = true;
+    }
+
+    /**
+     * The request ends, its answer sent (where PHP's server lets the
+     * connection go before the script ends): the completed orders' other
+     * pages, each order under its lock. When another request holds one, a
+     * row of its own is kept ({@see META_CLOSE}), and the next read-back
+     * closes them.
+     */
+    public static function close_at_end()
+    {
+        $todo = array_keys(self::$later);
+        self::$later = [];
+        if ($todo === []) {
+            return;
+        }
+        self::let_go();
+        foreach ($todo as $order_id) {
+            $lock = 'orboni_learnpress_lock_'.$order_id;
+            if (! Orboni_LP_Lock::take($lock)) {
+                if (self::keep_close($order_id)) {
+                    self::add_check($order_id, time() + self::CHECK_AGAIN * MINUTE_IN_SECONDS);
+                    Orboni_LP_Log::info(sprintf('Order %d: busy, so its other pages are closed by the next check.', $order_id));
+                }
+
+                continue;
+            }
+            try {
+                self::close_what($order_id);
+            } catch (Throwable $e) {
+                Orboni_LP_Log::error(sprintf('Order %d: its other pages were not closed: %s', $order_id, $e->getMessage()));
+            } finally {
+                Orboni_LP_Lock::release($lock);
+            }
+        }
+    }
+
+    /**
+     * A row of its own on the order, so a read-back or the event closes its
+     * pages: a token in each, so rows are deleted by their value, one at a
+     * time.
+     *
+     * @return bool whether it was kept
+     */
+    private static function keep_close($order_id)
+    {
+        if (! add_post_meta($order_id, self::META_CLOSE, wp_slash((string) wp_json_encode(['token' => wp_generate_password(12, false), 'at' => time()])))) {
+            Orboni_LP_Log::error(sprintf('Order %d: its other pages to close could not be kept, so they are left open until they run out.', $order_id));
+
+            return false;
+        }
+
+        return true;
+    }
+
+    /** WP-Cron's: the pages a webhook's request kept to close. */
+    public static function close_queued($order_id)
+    {
+        if (Orboni_LP_Settings::secret_key() !== '') {
+            self::close_kept((int) $order_id);
+        }
+    }
+
+    /**
+     * The pages a busy request kept to close, closed now, under the order's
+     * lock, the order completed or not. Only the rows read before the close
+     * are deleted, by their value, once it is done: one another request adds
+     * meanwhile stays for the next read-back, and so do they all when the
+     * close fails.
+     */
+    private static function close_kept($order_id)
+    {
+        wp_cache_delete($order_id, 'post_meta');
+        if (! get_post_meta($order_id, self::META_CLOSE, false)) {
+            return;
+        }
+        $lock = 'orboni_learnpress_lock_'.$order_id;
+        if (! Orboni_LP_Lock::take($lock)) {
+            self::check_again($order_id);
+
+            return;
+        }
+        $failed = false;
+        try {
+            wp_cache_delete($order_id, 'post_meta');
+            $rows = (array) get_post_meta($order_id, self::META_CLOSE, false);
+            if ($rows !== []) {
+                self::close_what($order_id);
+                foreach ($rows as $raw) {
+                    delete_post_meta($order_id, self::META_CLOSE, wp_slash((string) $raw));
+                }
+            }
+        } catch (Throwable $e) {
+            $failed = true;
+            Orboni_LP_Log::error(sprintf('Order %d: pages kept to close were not closed, so they stay kept: %s', $order_id, $e->getMessage()));
+        } finally {
+            Orboni_LP_Lock::release($lock);
+        }
+        if ($failed) {
+            self::check_again($order_id);
+        }
+    }
+
+    /**
+     * Each page of a completed order but the one that paid it, that nobody
+     * may be paying as Orboni shows it now, closed. A page last read back
+     * paid or run out is final at Orboni, and not asked about. Asked once
+     * each, with a short wait, as when an order is cancelled.
+     */
+    private static function close_what($order_id)
+    {
+        $secret = Orboni_LP_Settings::secret_key();
+        $order = $secret !== '' ? self::get($order_id) : null;
+        if (! $order) {
+            return;
+        }
+        wp_cache_delete($order_id, 'post_meta');
+        [, $paid_by] = self::step($order_id);
+        $states = self::states($order_id);
+        $api = new Orboni_LP_Api($secret, true);
+        foreach (array_slice(self::sessions($order_id), -self::PAGES_READ) as $id) {
+            $was = explode(':', (string) ($states[$id] ?? ''))[0];
+            if ($id === $paid_by || $was === 'complete' || $was === 'expired') {
+                continue;
+            }
+            $session = $api->get_session($id);
+            if (is_wp_error($session)) {
+                if (! Orboni_LP_Gateway::not_found($session)) {
+                    Orboni_LP_Log::error(sprintf('Order %d: session %s could not be read to close it: %s', $order_id, $id, $session->get_error_message()));
+                    self::note($order, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This order is completed, but its Orboni payment page %s could not be read, so it was not closed. Check it in the Orboni dashboard, and close it there unless a payment is on its way on it.', 'orboni-for-learnpress'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            if (! self::untouched($order, $session)) {
+                continue;
+            }
+            $closed = $api->expire_session($id);
+            if (is_wp_error($closed)) {
+                if (! Orboni_LP_Gateway::not_found($closed)) {
+                    Orboni_LP_Log::error(sprintf('Order %d: session %s could not be closed: %s', $order_id, $id, $closed->get_error_message()));
+                    self::note($order, sprintf(
+                        /* translators: %s: Orboni checkout session id */
+                        __('This order is completed, but its Orboni payment page %s could not be closed. Close it in the Orboni dashboard unless a payment is on its way on it.', 'orboni-for-learnpress'),
+                        $id
+                    ));
+                }
+
+                continue;
+            }
+            // Orboni answers a page it would not close as it is: only closed_at says it was.
+            if (! empty($closed['closed_at'])) {
+                Orboni_LP_Log::info(sprintf('Order %d: completed, so session %s was closed.', $order_id, $id));
+                self::note($order, sprintf(
+                    /* translators: %s: Orboni checkout session id */
+                    __('This order is completed, so its Orboni payment page %s, where nothing was paid and no coin was chosen, was closed: it can no longer be paid as well.', 'orboni-for-learnpress'),
+                    $id
+                ));
+            }
+        }
     }
 
     /**
@@ -532,6 +955,59 @@ class Orboni_LP_Orders
     }
 
     /**
+     * A page read back with a coin chosen on it is kept with its end; one
+     * read back closed (in the Orboni dashboard, by a cancel) is dropped,
+     * since whatever arrives there is held for review.
+     *
+     * @param  array<string, mixed>  $session
+     */
+    private static function coin_seen($order_id, array $session)
+    {
+        $id = (string) ($session['id'] ?? '');
+        $coins = self::meta($order_id, self::META_COINS);
+        $coins = is_array($coins) ? $coins : [];
+        if ($id === '' || (empty($session['payment']) && ! isset($coins[$id]))) {
+            return;
+        }
+        $ends = empty($session['closed_at']) && ! empty($session['payment']) ? (int) ($session['expires_at'] ?? 0) : null;
+        if ($ends !== null && ($session['status'] ?? '') === 'open') {
+            // Still open past its time (Orboni holds a page open while a network cannot be read): open now.
+            $ends = max($ends, time());
+        }
+        if ($ends !== null && isset($coins[$id])) {
+            // Never earlier than it was kept: a page held open past its time and run out since keeps the later end.
+            $ends = max($ends, (int) $coins[$id]);
+        }
+        if (($coins[$id] ?? null) === $ends) {
+            return;
+        }
+        if ($ends === null) {
+            unset($coins[$id]);
+        } else {
+            $coins[$id] = $ends;
+        }
+        self::set_meta($order_id, self::META_COINS, array_slice($coins, -self::PAGES_READ, null, true));
+    }
+
+    /**
+     * One of the order's pages had a coin chosen on it, as last read back,
+     * and is open or ended less than COIN_SECONDS ago: an address was
+     * shown, and a transfer the student sent from an exchange may not be
+     * seen yet.
+     */
+    public static function coin_waits($order_id)
+    {
+        $coins = self::meta($order_id, self::META_COINS);
+        foreach (is_array($coins) ? $coins : [] as $ends) {
+            if ((int) $ends > time() - self::COIN_SECONDS) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * The order's newest page ended less than LATE_HOURS ago, or has not
      * ended: Orboni may still take a payment on it, or have seen one since
      * it was last read back.
@@ -570,6 +1046,10 @@ class Orboni_LP_Orders
             return;
         }
 
+        $order = self::get($order_id);
+        if (! $order) {
+            return;
+        }
         $api = new Orboni_LP_Api(Orboni_LP_Settings::secret_key(), true);
         $states = self::states($order_id);
         $ended = ! self::late($order_id);
@@ -589,6 +1069,12 @@ class Orboni_LP_Orders
                         $id
                     ));
                 }
+
+                continue;
+            }
+            if (! self::belongs($order, $session)) {
+                // Another site's or another order's, such as a copy of this site's database: never closed from here.
+                Orboni_LP_Log::error(sprintf('Order %d: cancelled, but session %s is not this order\'s, so it was not closed.', $order_id, $id));
 
                 continue;
             }
@@ -678,6 +1164,57 @@ class Orboni_LP_Orders
     }
 
     /**
+     * A page of this order that nobody may be paying, as Orboni shows it
+     * now: open, nothing paid, within its time, and no coin chosen on it. A
+     * coin chosen means an address was shown, and the student may have sent
+     * to it from an exchange; Orboni's page chooses the coin by itself when
+     * it offers only one.
+     *
+     * @param  LP_Order  $order
+     * @param  mixed  $session
+     */
+    public static function untouched($order, $session)
+    {
+        return is_array($session) && self::belongs($order, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && (int) ($session['expires_at'] ?? 0) > time()
+            && array_key_exists('payment', $session) && $session['payment'] === null;
+    }
+
+    /**
+     * A page of this order, open with nothing paid, with a coin chosen on
+     * it: the student may be paying it.
+     *
+     * @param  LP_Order  $order
+     * @param  mixed  $session
+     */
+    public static function picking($order, $session)
+    {
+        return is_array($session) && self::belongs($order, $session)
+            && ($session['status'] ?? '') === 'open' && ($session['payment_status'] ?? '') === 'unpaid'
+            && ! empty($session['payment']);
+    }
+
+    /**
+     * The back link left this page open for the coin chosen on it: true the
+     * first time, so its note is written once however often the student
+     * comes back by it.
+     */
+    public static function spare($order_id, $session_id)
+    {
+        wp_cache_delete((int) $order_id, 'post_meta');
+        $spared = self::meta($order_id, self::META_SPARED);
+        $spared = is_array($spared) ? array_values(array_filter($spared, 'is_string')) : [];
+        if (in_array((string) $session_id, $spared, true)) {
+            return false;
+        }
+        $spared[] = (string) $session_id;
+        self::set_meta($order_id, self::META_SPARED, array_slice($spared, -self::PAGES_READ));
+
+        return true;
+    }
+
+    /**
      * @param  LP_Order  $order
      * @param  array<string, mixed>  $session  Orboni's checkout session object
      * @param  string  $event  the webhook's type, when a webhook brought it
@@ -691,6 +1228,8 @@ class Orboni_LP_Orders
 
             return;
         }
+        // Only a page of this order's keeps its Cancel away.
+        self::coin_seen($order_id, $session);
 
         $payment = (string) ($session['payment_status'] ?? '');
         $state = self::state($session);
@@ -712,6 +1251,8 @@ class Orboni_LP_Orders
             // changed by itself. Money that arrives anyway is said.
             if ($paid_here || in_array($payment, ['processing', 'partially_paid', 'held'], true)) {
                 self::left_alone($order, $session);
+            } else {
+                self::vanished($order, $session, __('This order does not wait for it: nothing is to be sent back for it.', 'orboni-for-learnpress'));
             }
         } elseif ($paid_here) {
             if (! self::complete($order, $session)) {
@@ -733,26 +1274,30 @@ class Orboni_LP_Orders
     private static function left_alone($order, array $session)
     {
         $status = self::status($order->get_id());
+        $payment = (string) ($session['payment_status'] ?? '');
         if ($status === 'completed') {
             // Completed by hand, as an admin does who has seen this money, or paid another way.
-            self::note($order, sprintf(
+            $text = sprintf(
                 /* translators: 1: Orboni session id, 2: the amount received, with its currency */
                 __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which was completed by hand or paid another way before this payment was recorded. Check whether the student also paid another way before sending anything back.', 'orboni-for-learnpress'),
                 (string) $session['id'],
                 self::money($session, 'amount_received')
-            ));
-
-            return;
+            );
+        } else {
+            $text = sprintf(
+                /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Cancelled" */
+                __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-learnpress'),
+                (string) $session['id'],
+                self::money($session, 'amount_received'),
+                LP_Order::get_status_label($status)
+            );
+            Orboni_LP_Log::error(sprintf('Order %d: paid on session %s while %s.', $order->get_id(), $session['id'], $status));
         }
-
-        self::note($order, sprintf(
-            /* translators: 1: Orboni session id, 2: the amount received, with its currency, 3: the order's status, e.g. "Cancelled" */
-            __('A payment arrived on Orboni session %1$s (%2$s received) for this order, which is %3$s. It was left as it is: send the money back from your wallet, or record the payment by hand.', 'orboni-for-learnpress'),
-            (string) $session['id'],
-            self::money($session, 'amount_received'),
-            LP_Order::get_status_label($status)
-        ));
-        Orboni_LP_Log::error(sprintf('Order %d: paid on session %s while %s.', $order->get_id(), $session['id'], $status));
+        self::note($order, $text);
+        // Money that came and is the site's to settle: held, part of it, or all of it.
+        if (in_array($payment, ['held', 'partially_paid', 'paid'], true)) {
+            self::alert($order->get_id(), 'alone:'.$session['id'].':'.$payment, $text);
+        }
     }
 
     /**
@@ -799,9 +1344,43 @@ class Orboni_LP_Orders
                 return;
         }
 
+        self::vanished($order, $session, __('The order still waits for its payment.', 'orboni-for-learnpress'));
+
         if ($status === 'expired' && $payment === 'unpaid' && (string) self::meta($order->get_id(), self::META_SESSION) === (string) $session['id']) {
             self::note($order, __('The Orboni payment page expired with nothing paid. The order stays Pending: the student can pay it from its "Pay with crypto" link (in their profile\'s orders, or on the order\'s page), or buy the course again.', 'orboni-for-learnpress'));
         }
+    }
+
+    /**
+     * Money a page had, on its way, held, part paid or paid short, that
+     * Orboni now shows unpaid: it left the chain or never confirmed. Judged
+     * by the page as just read; its state as last applied only says what
+     * money was on it (`paid`: a page that paid less than the order came to,
+     * refused, or a page paid as well). A note, and one email to the site's
+     * admin.
+     *
+     * @param  LP_Order  $order
+     * @param  array<string, mixed>  $session
+     * @param  string  $then  what it means for the order
+     * @return bool whether it was so
+     */
+    private static function vanished($order, array $session, $then)
+    {
+        $order_id = (int) $order->get_id();
+        $id = (string) $session['id'];
+        $was = (string) (explode(':', (string) (self::states($order_id)[$id] ?? ''))[1] ?? '');
+        if ((string) ($session['payment_status'] ?? '') !== 'unpaid' || ! in_array($was, ['processing', 'held', 'partially_paid', 'paid'], true)) {
+            return false;
+        }
+        $text = sprintf(
+            /* translators: %s: Orboni checkout session id */
+            __('The money that was on its way to Orboni payment page %s, or that arrived on it, is no longer on the chain, or was never confirmed: nothing is paid on that page now.', 'orboni-for-learnpress'),
+            $id
+        ).' '.$then;
+        self::note($order, $text);
+        self::alert($order_id, 'vanished:'.$id.':'.$was, $text);
+
+        return true;
     }
 
     /**
@@ -1131,11 +1710,13 @@ class Orboni_LP_Orders
             }
 
             if ($event === self::EXTRA) {
-                self::note($order, sprintf(
+                $text = sprintf(
                     /* translators: %s: the amount received in all, with its currency */
                     __('More money arrived after this order was paid: %s received in all. Orboni does not complete an order twice; send the difference back from your wallet if the student asks.', 'orboni-for-learnpress'),
                     self::money($session, 'amount_received')
-                ));
+                );
+                self::note($order, $text);
+                self::alert($order_id, 'extra:'.$id, $text);
             }
 
             return;
@@ -1155,15 +1736,119 @@ class Orboni_LP_Orders
             }
 
             // Another of the order's sessions paid too.
-            self::note($order, sprintf(
+            $text = sprintf(
                 /* translators: 1: Orboni session id, 2: the amount received, with its currency */
                 __('This order was already paid, and another payment page (%1$s) was paid as well: %2$s. Send it back to the student from your wallet.', 'orboni-for-learnpress'),
                 $id,
                 self::money($session, 'amount_received')
-            ));
+            );
+            self::note($order, $text);
             self::set_state($order_id, $session);
             Orboni_LP_Log::error(sprintf('Order %d: paid twice, again by session %s.', $order_id, $id));
+            self::alert($order_id, 'paid_twice:'.$id, $text);
+        } elseif ($new) {
+            self::money_elsewhere($order, $session, $step);
         }
+    }
+
+    /**
+     * Money held for review, or part of a payment, on another page of an
+     * order a page paid: a note, once a page and kind, and one email when
+     * something is to be done. When a payment in full there would still
+     * complete the order (taken back after the money that paid it left the
+     * chain), part of it on a page still open is said as such: the page
+     * asks for the rest, and nothing is to be sent back yet; held money is
+     * said to complete it once accepted. What completes is left to its own
+     * handling: "paid as well", or the order's payment.
+     *
+     * @param  LP_Order  $order
+     * @param  array<string, mixed>  $session
+     * @param  string  $step  how far the order's payment got
+     */
+    private static function money_elsewhere($order, array $session, $step)
+    {
+        $order_id = (int) $order->get_id();
+        $id = (string) $session['id'];
+        $payment = (string) ($session['payment_status'] ?? '');
+        $status = self::status($order_id);
+        // Taken back after the money that paid it left the chain: a payment in full here still completes it.
+        $waits = in_array($step, [self::REVERSING, self::REVERSED_STEP], true) && in_array($status, ['pending', 'processing', 'failed'], true);
+        if ($payment === 'unpaid') {
+            // What was on that page left the chain or never confirmed: said, and nothing more to look for there.
+            $then = $waits ? __('The order still waits for its payment.', 'orboni-for-learnpress') : __('This order does not wait for it: nothing is to be sent back for it.', 'orboni-for-learnpress');
+            if (self::vanished($order, $session, $then)) {
+                self::set_state($order_id, $session);
+            }
+
+            return;
+        }
+        if (! in_array($payment, ['processing', 'held', 'partially_paid'], true)) {
+            return;
+        }
+        $kind = static function ($page, $payment) use ($waits) {
+            if ($payment === 'processing' || $payment === 'held') {
+                return $payment;
+            }
+
+            return $payment === 'partially_paid' ? ($page === 'open' && $waits ? 'asks' : 'back') : '';
+        };
+        [$was_status, $was_payment] = array_pad(explode(':', (string) (self::states($order_id)[$id] ?? ''), 2), 2, '');
+        $now = $kind((string) ($session['status'] ?? ''), $payment);
+        // Said once a kind: part paid while the page was open, then when it closed, is said again only when it changes what to do.
+        if ($kind($was_status, $was_payment) !== $now) {
+            $label = LP_Order::get_status_label($status);
+            if ($now === 'processing') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Completed" */
+                    __('A payment is on its way to Orboni payment page %1$s of this order, which is %2$s.', 'orboni-for-learnpress'),
+                    $id,
+                    $label
+                ).' '.($waits
+                    ? __('Once it is final, it completes this order.', 'orboni-for-learnpress')
+                    : __('It does not pay this order: once it is final, a note here says so.', 'orboni-for-learnpress'));
+            } elseif ($now === 'held' && $waits) {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Failed", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s, held for your review in the Orboni dashboard. Accepted there, it completes this order.', 'orboni-for-learnpress'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'held') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Completed", 3: the amount received, with its currency */
+                    __('Money arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s, held for your review in the Orboni dashboard. Decide there, and send it back to the student from your wallet if they paid twice.', 'orboni-for-learnpress'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received')
+                );
+            } elseif ($now === 'asks') {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Failed", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s of %4$s. The page asks the student for the rest, and a payment in full there completes this order: nothing is to be sent back yet.', 'orboni-for-learnpress'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            } else {
+                $text = sprintf(
+                    /* translators: 1: Orboni checkout session id, 2: the order's status, e.g. "Completed", 3: the amount received, 4: the amount due, each with its currency */
+                    __('Part of a payment arrived on Orboni payment page %1$s of this order, which is %2$s: %3$s of %4$s. It does not pay this order: send it back to the student from your wallet.', 'orboni-for-learnpress'),
+                    $id,
+                    $label,
+                    self::money($session, 'amount_received'),
+                    self::money($session, 'amount_due')
+                );
+            }
+            self::note($order, $text);
+            Orboni_LP_Log::error(sprintf('Order %d: money %s on session %s of an order another page paid.', $order_id, $payment, $id));
+            if ($now === 'back' || $now === 'held') {
+                // Money to settle: on its way is emailed only if it then vanishes ({@see vanished()}) or lands.
+                self::alert($order_id, 'elsewhere:'.$id.':'.$now, $text);
+            }
+        }
+        self::set_state($order_id, $session);
     }
 
     /** "Paid with 25.00 USDT on TRON (25.00 USD) through Orboni, session cs_live_…." @param  array<string, mixed>  $session */

@@ -28,7 +28,7 @@ class Orboni_LP_Plugin
     public const SESSION_PLACEHOLDER = '{CHECKOUT_SESSION_ID}';
 
     /** The notices it shows: its own, and the gateway's refusals. */
-    private const NOTICES = ['cancelled', 'left_open', 'expired', 'checking', 'moving', 'part_paid', 'unavailable', 'minimum', 'minimum_usd', 'amount', 'currency', 'subscription', 'closed'];
+    private const NOTICES = ['cancelled', 'left_open', 'expired', 'coin_wait', 'checking', 'moving', 'short', 'part_paid', 'unavailable', 'minimum', 'minimum_usd', 'amount', 'currency', 'subscription', 'closed'];
 
     public static function register()
     {
@@ -162,14 +162,18 @@ class Orboni_LP_Plugin
             self::to_order_page($order);
         }
         if (is_array($session) && Orboni_LP_Gateway::money_moving($session)) {
-            self::to_order_page($order, 'moving');
+            self::to_order_page($order, Orboni_LP_Gateway::covers($order, $session) ? 'moving' : 'short');
         }
         if (is_array($session) && Orboni_LP_Gateway::part_paid_closed($session)) {
             self::to_order_page($order, 'part_paid');
         }
         // Still open: the page they came from, never another.
         if ($action === 'return' && Orboni_LP_Gateway::reusable($session) && $session['id'] === $id) {
-            Orboni_LP_Gateway::redirect_to($session['url']);
+            if (Orboni_LP_Gateway::covers($order, $session)) {
+                Orboni_LP_Gateway::redirect_to($session['url']);
+            }
+            // It asks less than the order comes to now: its "Pay with crypto" makes a page for what is due.
+            self::to_order_page($order);
         }
         // Orboni could not be read: nothing is said to be paid or not. It has no such page
         // (`gone`): nothing can be paid on it, and the student is told as of a page that ran out.
@@ -181,7 +185,14 @@ class Orboni_LP_Plugin
             self::to_order_page($order, 'left_open');
         }
 
-        self::to_order_page($order, $action === 'cancel' ? 'cancelled' : 'expired');
+        // A page that ran out by itself before the student left it was not cancelled: it closed unpaid.
+        $ran_out = is_array($session) && ($session['status'] ?? '') === 'expired' && empty($session['closed_at']);
+        // A coin was chosen on it within the hour: a payment sent from an exchange may still arrive and complete the order.
+        // Only for a page that asks what the order comes to now: a payment there completes it.
+        if ($ran_out && ! empty($session['payment']) && (int) ($session['expires_at'] ?? 0) > time() - HOUR_IN_SECONDS && Orboni_LP_Gateway::covers($order, $session)) {
+            self::to_order_page($order, 'coin_wait');
+        }
+        self::to_order_page($order, $action === 'cancel' && ! $ran_out ? 'cancelled' : 'expired');
     }
 
     /**
@@ -265,8 +276,10 @@ class Orboni_LP_Plugin
         }
 
         if (Orboni_LP_Orders::waiting($order_id)) {
-            if ($notice !== 'moving') {
-                $lines[] = esc_html(self::on_its_way());
+            // Never "you will be enrolled" for a payment on a page that asks less than the order comes to now.
+            $covers = Orboni_LP_Gateway::waiting_covers($order);
+            if (! in_array($notice, ['moving', 'short'], true)) {
+                $lines[] = esc_html($covers ? self::on_its_way() : Orboni_LP_Gateway::refusal('short'));
             }
         } elseif (Orboni_LP_Orders::part_paid_closed($order_id)) {
             // No new page: the student would pay all of it again.
@@ -294,6 +307,9 @@ class Orboni_LP_Plugin
             case 'expired':
                 return __('The payment page closed before a payment arrived. Your order is kept: pay it again here.', 'orboni-for-learnpress');
 
+            case 'coin_wait':
+                return __('The payment page closed before a payment arrived, but a coin was chosen on it: if you already sent the payment, it still completes this order once it arrives, so please wait for it before paying again.', 'orboni-for-learnpress');
+
             case 'checking':
                 return __('Your payment could not be checked just now. If you paid, your order is completed by itself once the payment is confirmed; you can close this page.', 'orboni-for-learnpress');
         }
@@ -316,7 +332,9 @@ class Orboni_LP_Plugin
             return $actions;
         }
 
-        if (Orboni_LP_Orders::waiting((int) $order_id)) {
+        if (Orboni_LP_Orders::waiting((int) $order_id) && ! Orboni_LP_Gateway::waiting_covers($order)) {
+            $actions['orboni-pay'] = ['url' => '', 'text' => __('Payment short: please contact us', 'orboni-for-learnpress')];
+        } elseif (Orboni_LP_Orders::waiting((int) $order_id)) {
             $actions['orboni-pay'] = ['url' => '', 'text' => __('Payment on its way', 'orboni-for-learnpress')];
         } elseif (Orboni_LP_Orders::part_paid_closed((int) $order_id)) {
             $actions['orboni-pay'] = ['url' => '', 'text' => __('Part paid: please contact us', 'orboni-for-learnpress')];

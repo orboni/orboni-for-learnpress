@@ -81,6 +81,9 @@ class Orboni_LP_Orders
     /** The order's pages a coin was chosen on, as read back, with their end: the student's Cancel waits for them ({@see coin_waits()}). */
     public const META_COINS = '_orboni_coins';
 
+    /** What each page asked when it was made, by page ("2400usd"): whether the payment on it covers the order now. */
+    public const META_PRICED = '_orboni_priced';
+
     /** Seconds after its end that a page with a coin chosen keeps the student's Cancel away: a transfer sent from an exchange may take that long to be seen. */
     private const COIN_SECONDS = 3600;
 
@@ -89,6 +92,9 @@ class Orboni_LP_Orders
 
     /** The pages a webhook's request kept to close, closed apart from it (WP-Cron): its answer never waits on Orboni. */
     public const CLOSE_HOOK = 'orboni_learnpress_close_kept';
+
+    /** Seconds after a webhook's request that its queued close runs: once that request has let the order's lock go. */
+    private const CLOSE_DELAY = 60;
 
     public const EVENTS_KEPT = 30;
 
@@ -599,7 +605,7 @@ class Orboni_LP_Orders
 
         $order = self::get($order_id);
         try {
-            wp_mail((string) get_option('admin_email'), sprintf(
+            $sent = wp_mail((string) get_option('admin_email'), sprintf(
                 /* translators: 1: site name, 2: order number, e.g. #0000000123 */
                 __('[%1$s] A crypto payment needs your attention: order %2$s', 'orboni-for-learnpress'),
                 wp_specialchars_decode((string) get_bloginfo('name'), ENT_QUOTES),
@@ -612,6 +618,12 @@ class Orboni_LP_Orders
         } catch (Throwable $e) {
             // Another plugin's mailer: the note says it all the same.
             Orboni_LP_Log::error(sprintf('Order %d: the email to the site\'s admin failed: %s', $order_id, $e->getMessage()));
+
+            return false;
+        }
+        if (! $sent) {
+            // The site's mailer refused it: logged, and not tried again (the note says it all the same).
+            Orboni_LP_Log::error(sprintf('Order %d: the email to the site\'s admin could not be sent (%s).', $order_id, $reason));
 
             return false;
         }
@@ -642,8 +654,8 @@ class Orboni_LP_Orders
         }
         if (self::$answering) {
             self::$queued[$order_id] = true;
-            if (self::keep_close($order_id) && ! wp_next_scheduled(self::CLOSE_HOOK, [$order_id])) {
-                wp_schedule_single_event(time(), self::CLOSE_HOOK, [$order_id]);
+            if (self::keep_close($order_id)) {
+                self::queue_close($order_id);
             }
 
             return;
@@ -735,6 +747,32 @@ class Orboni_LP_Orders
         }
 
         return true;
+    }
+
+    /**
+     * The WP-Cron event that closes what a webhook's request kept, a minute
+     * on, once that request has let the order's lock go (the event would
+     * find the lock held, and leave the close to a read-back); the next
+     * read-back does it otherwise. One still to run is enough: WP-Cron takes
+     * an event off its list before it runs it.
+     */
+    private static function queue_close($order_id)
+    {
+        $refused = '';
+        try {
+            if (wp_next_scheduled(self::CLOSE_HOOK, [$order_id]) === false) {
+                $queued = wp_schedule_single_event(time() + self::CLOSE_DELAY, self::CLOSE_HOOK, [$order_id], true);
+                if ($queued !== true) {
+                    $refused = is_wp_error($queued) ? $queued->get_error_message() : 'WP-Cron did not take it';
+                }
+            }
+        } catch (Throwable $e) {
+            $refused = $e->getMessage();
+        }
+        if ($refused !== '') {
+            Orboni_LP_Log::error(sprintf('Order %d: the close of its other pages could not be queued, so the next check does it: %s', $order_id, $refused));
+            self::check_again($order_id);
+        }
     }
 
     /** WP-Cron's: the pages a webhook's request kept to close. */
@@ -917,14 +955,21 @@ class Orboni_LP_Orders
      */
     public static function waiting($order_id)
     {
-        foreach (self::states($order_id) as $state) {
+        return self::waiting_pages($order_id) !== [];
+    }
+
+    /** @return list<string> the pages {@see waiting()} sees money on */
+    public static function waiting_pages($order_id)
+    {
+        $pages = [];
+        foreach (self::states($order_id) as $page => $state) {
             [$status, $payment] = array_pad(explode(':', $state, 2), 2, '');
             if (in_array($payment, ['processing', 'held', 'paid'], true) || ($payment === 'partially_paid' && $status !== 'expired')) {
-                return true;
+                $pages[] = (string) $page;
             }
         }
 
-        return false;
+        return $pages;
     }
 
     /** One of the order's pages closed with part of the amount paid: the student is to settle it with the site. */
@@ -1160,7 +1205,7 @@ class Orboni_LP_Orders
         return $id !== ''
             && in_array($id, self::sessions($order_id), true)
             && (string) ($session['client_reference_id'] ?? '') === (string) $order_id
-            && (string) (((array) ($session['metadata'] ?? []))['learnpress_site'] ?? '') === Orboni_LP_Settings::site_key();
+            && Orboni_LP_Settings::is_site(((array) ($session['metadata'] ?? []))['learnpress_site'] ?? '');
     }
 
     /**
@@ -1644,6 +1689,11 @@ class Orboni_LP_Orders
         self::schedule_at($order_id, array_map(static function ($minutes) {
             return time() + $minutes * MINUTE_IN_SECONDS;
         }, self::CHECK_AFTER_PAID));
+        // A close kept and not queued (WP-Cron refused it) is not left to the first of those, an hour on.
+        wp_cache_delete((int) $order_id, 'post_meta');
+        if (get_post_meta((int) $order_id, self::META_CLOSE, false) && wp_next_scheduled(self::CLOSE_HOOK, [(int) $order_id]) === false) {
+            self::check_again((int) $order_id);
+        }
     }
 
     /**

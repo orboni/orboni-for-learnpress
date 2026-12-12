@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
 Requires Plugins: learnpress
-Stable tag: 1.0.3
+Stable tag: 1.0.4
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -108,6 +108,13 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 4. An order paid with crypto, with its notes.
 
 == Changelog ==
+
+= 1.0.4 =
+* Your site recognises its own payment pages by the home address saved in WordPress, not the one a language plugin (WPML's or Polylang's language folders) or an https request shows: a page made in one language could be taken for another site's when its webhook arrived. Pages made by earlier versions are still recognised.
+* When your site cannot send an email, the plugin's log says the email to you could not be sent, instead of saying it was sent. The note on the order says it all the same.
+* When Orboni's webhook completes an order, the close of its other payment pages runs a minute later, once the webhook is done with the order, instead of finding the order busy and waiting for the next check.
+* A student is never sent back to a payment page that asks less than the order comes to now, and is no longer told a payment that does not cover the order will enrol them, on the order's page or in their profile: they are asked to contact you about the difference.
+* A student who leaves a payment page that had already run out is told it closed before a payment arrived, not that the payment was cancelled; when they had chosen a coin on it less than an hour before, they are asked to wait for a payment already sent before paying again.
 
 = 1.0.3 =
 * The payment page's back link no longer closes a page where the student has chosen a coin, since they may have sent the payment from an exchange (it stays open, with a note, once), nor one past its time. "Pay with crypto" goes back to a page with a coin chosen instead of opening a second one beside it. The student cannot cancel the order until an hour after such a page ran out.

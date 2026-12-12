@@ -213,7 +213,8 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
                 return self::refused('paid');
             }
 
-            return self::refused('moving');
+            // Never "you will be enrolled" for a payment that asks less than the order comes to now.
+            return self::refused($order && self::covers($order, $session) ? 'moving' : 'short');
         }
 
         return self::session_url($order, $api, $amount, $currency, $session);
@@ -231,6 +232,51 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
 
         return in_array($payment, ['paid', 'processing', 'held'], true)
             || ($payment === 'partially_paid' && ($session['status'] ?? '') !== 'expired');
+    }
+
+    /**
+     * A page that asks what the order comes to now, in its currency: the
+     * student is never sent to pay less than is due, nor told a payment
+     * there enrols them (an order whose total was changed after the page
+     * was made).
+     *
+     * @param  LP_Order  $order
+     * @param  mixed  $session
+     */
+    public static function covers($order, $session)
+    {
+        $currency = strtoupper((string) $order->get_currency());
+
+        return is_array($session) && strtoupper((string) ($session['currency'] ?? '')) === $currency
+            && (int) ($session['amount_total'] ?? 0) >= Orboni_LP_Settings::minor((float) $order->get_total(), $currency);
+    }
+
+    /**
+     * Whether every page with money on it that the order waits for
+     * ({@see Orboni_LP_Orders::waiting_pages()}) asks what the order comes to
+     * now, as kept when it was made (its amount and currency): the order's
+     * page and the profile say a payment enrols the student only then. A
+     * page with no amount kept (made before 1.0.4, the order's current one
+     * aside) counts as covering.
+     *
+     * @param  LP_Order  $order
+     */
+    public static function waiting_covers($order)
+    {
+        $order_id = (int) $order->get_id();
+        $priced = Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_PRICED);
+        $priced = is_array($priced) ? $priced : [];
+        $current = (string) Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_SESSION);
+        $currency = strtoupper((string) $order->get_currency());
+        $due = Orboni_LP_Settings::minor((float) $order->get_total(), $currency);
+        foreach (Orboni_LP_Orders::waiting_pages($order_id) as $page) {
+            $asked = (string) ($priced[$page] ?? ($page === $current ? Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_AMOUNT) : ''));
+            if (preg_match('/^(\d+)([a-z]+)$/', $asked, $m) === 1 && (strtoupper($m[2]) !== $currency || (int) $m[1] < $due)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /**
@@ -330,6 +376,10 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
         }
         Orboni_LP_Orders::set_meta($order_id, Orboni_LP_Orders::META_SESSION, $session['id']);
         Orboni_LP_Orders::set_meta($order_id, Orboni_LP_Orders::META_AMOUNT, $priced);
+        $all = Orboni_LP_Orders::meta($order_id, Orboni_LP_Orders::META_PRICED);
+        $all = is_array($all) ? $all : [];
+        $all[$session['id']] = $priced;
+        Orboni_LP_Orders::set_meta($order_id, Orboni_LP_Orders::META_PRICED, array_slice($all, -20, null, true));
         Orboni_LP_Orders::set_meta($order_id, Orboni_LP_Orders::META_ATTEMPT, $attempt);
         Orboni_LP_Orders::set_meta($order_id, Orboni_LP_Orders::META_EXPIRES, $expires);
         Orboni_LP_Orders::note($order, sprintf(
@@ -502,6 +552,9 @@ class Orboni_LP_Gateway extends LP_Gateway_Abstract
 
             case 'moving':
                 return Orboni_LP_Plugin::on_its_way();
+
+            case 'short':
+                return __('A payment for this order has arrived or is on its way, but it does not cover what the order comes to now. Please contact us about the difference: what you sent is not lost.', 'orboni-for-learnpress');
 
             case 'part_paid':
                 return __('Part of your payment arrived before the payment page closed. Please contact us about this order before paying again: what you sent is not lost.', 'orboni-for-learnpress');

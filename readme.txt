@@ -5,7 +5,7 @@ Requires at least: 6.5
 Tested up to: 7.2
 Requires PHP: 7.4
 Requires Plugins: learnpress
-Stable tag: 1.0.4
+Stable tag: 1.0.5
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -42,6 +42,7 @@ The payment page offers only the coins you have set a wallet for in the Orboni d
 * The payment page's back link closes the page while nothing is paid and no coin is chosen on it, and brings the student back to the order's page, to pay with crypto again or buy the course another way. A page with a payment confirming, or one that has just run out, is not closed, so a payment sent in time is never held for review. A page where the student has chosen a coin is left open, since they may have sent the payment from an exchange, and a note says so. Orboni's payment page chooses the coin by itself when it offers a single coin on a single network, so then the back link leaves the page open.
 * LearnPress's Cancel is not offered on an order while its payment page is open or money for it has arrived, nor for an hour after a page where the student chose a coin ran out (a payment sent from an exchange may still arrive), and for a day after the page ran out it checks the payment again first, so a payment that arrived since keeps the order. However an order is cancelled, its payment pages that can still be paid are closed at Orboni, a page that ran out less than a day ago included, so nobody pays an order that no longer waits for it: money that still arrives on one is held for your review in the Orboni dashboard. A page with a payment on its way is left open, and a note on the order names it.
 * The order's page and the profile's orders say when a payment is on its way.
+* Every note on a crypto order is on its screen in LearnPress → Orders, newest first, in a "Crypto payment (Orboni)" box below the order's details.
 * Test keys let you try the whole flow before you take real payments.
 
 Your site can sell in US dollars, euros, pounds, Swiss francs, złoty, Czech koruna, forints, lei, Danish, Swedish and Norwegian kroner, Icelandic krónur, lira, yen, won, yuan, Hong Kong and Singapore dollars, rupees, rupiah, ringgit, pesos (Philippine and Mexican), baht, shekels, Australian, New Zealand and Canadian dollars, reais, rand, hryvnias, Argentine and Chilean pesos, dirhams, riyals, Taiwan dollars and đồng. Orboni turns the price into dollars at the rate of the day (the European Central Bank's, or the market's for a currency the ECB does not publish), and the student pays that in the coin they pick. A payment is worth at least $1.
@@ -83,7 +84,7 @@ Yes, when LearnPress's guest checkout is on (LearnPress → Settings → Payment
 
 = Where are the logs? =
 
-What happened to each order is in its notes (LearnPress → Orders → the order). Requests and webhooks are written to the site's PHP error log (`wp-content/debug.log` with `WP_DEBUG_LOG` on), each line starting "Orboni for LearnPress:", while the method's "Debug log" box is ticked; errors are written either way. Keys and signing secrets are never logged.
+What happened to each order is in its notes, newest first, in the "Crypto payment (Orboni)" box on the order's screen (LearnPress → Orders → the order). Requests and webhooks are written to the site's PHP error log (`wp-content/debug.log` with `WP_DEBUG_LOG` on), each line starting "Orboni for LearnPress:", while the method's "Debug log" box is ticked; errors are written either way. Keys and signing secrets are never logged.
 
 = Can I use one Orboni project for several sites? =
 
@@ -105,9 +106,12 @@ Every request carries your Orboni secret key. Orboni's [Terms of Service](https:
 1. "Crypto" at LearnPress's checkout.
 2. Orboni's payment page: the coin, the amount, the address and its QR code.
 3. The method's settings in LearnPress → Settings → Payments → Crypto (Orboni).
-4. An order paid with crypto, with its notes.
+4. An order paid with crypto, with its notes in the "Crypto payment (Orboni)" box.
 
 == Changelog ==
+
+= 1.0.5 =
+* LearnPress's order screen now shows a crypto order's notes, newest first, each with its date and time, in a "Crypto payment (Orboni)" box below the order's details: paid, part paid, held for your review, money that left the chain, an order set back, and any other note on the order. Until now they could be read only on WordPress's Comments screen.
 
 = 1.0.4 =
 * Your site recognises its own payment pages by the home address saved in WordPress, not the one a language plugin (WPML's or Polylang's language folders) or an https request shows: a page made in one language could be taken for another site's when its webhook arrived. Pages made by earlier versions are still recognised.

@@ -44,6 +44,7 @@ class Orboni_LP_Plugin
         Orboni_LP_Settings::register();
         Orboni_LP_Orders::register();
         Orboni_LP_Webhook::register();
+        Orboni_LP_Admin::register();
     }
 
     /** @param  array<string, string|object>  $gateways */
